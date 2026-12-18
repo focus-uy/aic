@@ -1,0 +1,120 @@
+#!/bin/bash
+# Run a policy on an aic_engine trial config in headless Gazebo, inside the aic_gz image, the way the challenge's
+# evaluation runs a submission: aic_engine + Gazebo under the `eval` Zenoh identity, the policy's aic_model under the
+# `model` identity with the challenge's access-control list, the world at its own real-time factor. aic_engine scores
+# each trial as the challenge does (<out>/aic_results/scoring.yaml).
+#
+#   gz_eval_run --config <engine.yaml> --out <dir> [--policy-class focus_policy.FocusPolicy] [--trace] [--timeout <s>]
+#               [-- <aic_model ros args>]
+#     --trace      the policy's per-episode timing and camera-frame counts, and its camera inputs as video (<out>/policy)
+#     --timeout    wall-time cap for the whole run (default: the config's task time limits + 180 s per trial)
+# The policy's own settings come from its environment (e.g. FOCUS_POLICY_* for focus_policy.FocusPolicy).
+#
+# The run's status goes to <out>/run_status.json and the exit code:
+#   0  ok             aic_engine processed every trial and exited cleanly
+#   10 crash          a simulation process died before aic_engine finished (a process dying after it, like Gazebo's
+#                     component_container's double free at shutdown, is noted as post_scoring_crash, not a crash)
+#   11 hang           no end within --timeout
+#   12 policy_exited  the aic_model process exited before aic_engine finished
+#   13 engine_failed  aic_engine exited with an error, or the bringup ended without it finishing
+# aic_engine's trial bags (~120 MB each) are deleted once the run ends.
+set -uo pipefail
+
+CONFIG=; OUT=; TRACE=0; TIMEOUT=; POLICY_CLASS=focus_policy.FocusPolicy; MODEL_ARGS=()
+while [[ $# -gt 0 ]]; do case $1 in
+  --config) CONFIG=$2; shift 2;; --out) OUT=$2; shift 2;; --policy-class) POLICY_CLASS=$2; shift 2;;
+  --trace) TRACE=1; shift;; --timeout) TIMEOUT=$2; shift 2;;
+  --) shift; MODEL_ARGS=("$@"); break;;
+  *) echo "unknown argument $1" >&2; exit 2;; esac; done
+[[ -f $CONFIG && -n $OUT ]] || { echo "need --config <file> --out <dir>" >&2; exit 2; }
+
+set +u; source /ws_aic/install/setup.bash; set -u
+mkdir -p "$OUT"
+export AIC_RESULTS_DIR=$OUT/aic_results ROS_LOG_DIR=$OUT/ros_log RMW_IMPLEMENTATION=rmw_zenoh_cpp
+unset DISPLAY   # ogre2 renders headless through EGL
+cp "$CONFIG" "$OUT/engine_config.yaml"
+[[ $TRACE == 1 ]] && export FOCUS_POLICY_TRACE_DIR=$OUT/policy
+
+# Zenoh, as the challenge's aic_eval / aic_model entrypoints set it up: a router (the challenge's config, with its ACL),
+# sessions with Zenoh's default config plus overrides, one password per identity. Only the router's listen address
+# (loopback; the container has its own network namespace) and the model's connect endpoint are ours.
+CRED=$OUT/.zenoh_credentials
+EPW=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n'); MPW=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf 'eval:%s\nmodel:%s\n' "$EPW" "$MPW" > "$CRED"; chmod 600 "$CRED"
+auth() { echo ";transport/auth/usrpwd/user=\"$1\";transport/auth/usrpwd/password=\"$2\";transport/auth/usrpwd/dictionary_file=\"$CRED\""; }
+ROUTER='mode="router";listen/endpoints=["tcp/127.0.0.1:7447"];connect/endpoints=[];routing/router/peers_failover_brokering=true;transport/shared_memory/enabled=false'$(auth eval "$EPW")
+EVAL_SESSION='transport/shared_memory/enabled=false'$(auth eval "$EPW")
+MODEL_SESSION='connect/endpoints=["tcp/127.0.0.1:7447"];transport/shared_memory/enabled=false'$(auth model "$MPW")
+printf 'config=%s\npolicy_class=%s\ntrace=%s\naic=%s\n' "$CONFIG" "$POLICY_CLASS" "$TRACE" \
+  "$(cat /ws_aic/AIC_COMMIT 2>/dev/null || echo unknown)" > "$OUT/run.cfg"
+env | grep '^FOCUS_POLICY_' | sort >> "$OUT/run.cfg"
+
+PGIDS=()
+stop_all() {
+  for g in "${PGIDS[@]}"; do kill -INT -- -"$g" 2>/dev/null; done; sleep 3
+  for g in "${PGIDS[@]}"; do kill -KILL -- -"$g" 2>/dev/null; done
+}
+trap stop_all EXIT
+
+ZENOH_ROUTER_CONFIG_URI=/aic_zenoh_config.json5 ZENOH_CONFIG_OVERRIDE=$ROUTER \
+  setsid ros2 run rmw_zenoh_cpp rmw_zenohd > "$OUT/router.log" 2>&1 &
+PGIDS+=($!); sleep 2
+
+ZENOH_CONFIG_OVERRIDE=$EVAL_SESSION \
+  setsid ros2 launch aic_bringup aic_gz_bringup.launch.py gazebo_gui:=false launch_rviz:=false ground_truth:=false \
+  start_aic_engine:=true shutdown_on_aic_engine_exit:=true aic_engine_config_file:="$OUT/engine_config.yaml" \
+  > "$OUT/bringup.log" 2>&1 &
+BRINGUP=$!; PGIDS+=($BRINGUP)
+
+# aic_model under the venv's python3 (torch / lerobot); `ros2 run` would pick /usr/bin/python3. Default Zenoh session
+# config plus the override, as the challenge's aic_model container runs it.
+ZENOH_CONFIG_OVERRIDE=$MODEL_SESSION \
+  setsid python3 "$(ros2 pkg prefix aic_model)/lib/aic_model/aic_model" \
+  --ros-args -p use_sim_time:=true -p policy:="$POLICY_CLASS" "${MODEL_ARGS[@]}" > "$OUT/model.log" 2>&1 &
+MODEL=$!; PGIDS+=($MODEL)
+echo "gz_eval_run: bringup pid $BRINGUP, model pid $MODEL, logs in $OUT"
+
+if [[ -z $TIMEOUT ]]; then
+  TIMEOUT=$(python3 -c "import sys, yaml; c = yaml.safe_load(open(sys.argv[1])); \
+print(int(sum(float(k['time_limit']) + 180 for tr in c['trials'].values() for k in tr['tasks'].values())))" "$OUT/engine_config.yaml")
+fi
+
+engine_done() { sed 's/\x1b\[[0-9;]*m//g' "$OUT/bringup.log" 2>/dev/null | grep -q 'aic_engine-[0-9]*\]: process has finished cleanly'; }
+status_json() {  # status detail
+  python3 - "$OUT" "$1" "$2" "$TIMEOUT" "$(( $(date +%s) - T0 ))" <<'PY'
+import json, re, sys
+out, status, detail, timeout, wall = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+lines = re.sub(r"\x1b\[[0-9;]*m", "", open(f"{out}/bringup.log", errors="replace").read()).splitlines()
+end = next((i for i, l in enumerate(lines) if re.search(r"aic_engine-\d+\]: process has finished cleanly", l)), None)
+died_after = [l[:200] for l in (lines[end:] if end is not None else [])
+              if "process has died" in l or "double free" in l or "Segmentation fault" in l]
+json.dump({"status": status, "detail": detail, "wall_s": wall, "timeout_s": timeout,
+           "post_scoring_crash": died_after or None}, open(f"{out}/run_status.json", "w"), indent=1)
+PY
+}
+
+T0=$(date +%s); STATUS=; DETAIL=
+while kill -0 "$BRINGUP" 2>/dev/null; do
+  sleep 5
+  engine_done && continue   # shutting down after the last trial: whatever dies now is not a crash
+  died=$(sed 's/\x1b\[[0-9;]*m//g' "$OUT/bringup.log" | grep -m1 'process has died')
+  if [[ -n $died ]]; then
+    if grep -q 'aic_engine-[0-9]*\]: process has died' <<< "$died"; then STATUS=engine_failed; else STATUS=crash; fi
+    DETAIL=${died:0:200}; break
+  fi
+  if ! kill -0 "$MODEL" 2>/dev/null; then
+    sleep 10; engine_done && continue   # aic_engine shuts the model down right before it finishes
+    STATUS=policy_exited; DETAIL="aic_model exited: $(tail -1 "$OUT/model.log" | cut -c1-160)"; break
+  fi
+  if (( $(date +%s) - T0 > TIMEOUT )); then STATUS=hang; DETAIL="no end after ${TIMEOUT}s"; break; fi
+done
+if [[ -z $STATUS ]]; then
+  wait "$BRINGUP"; brc=$?
+  if engine_done; then STATUS=ok; DETAIL="bringup exited $brc"
+  else STATUS=engine_failed; DETAIL="bringup exited $brc before aic_engine finished"; fi
+fi
+stop_all; trap - EXIT
+status_json "$STATUS" "$DETAIL"
+find "$AIC_RESULTS_DIR" -maxdepth 1 -name 'bag_*' -exec rm -rf {} + 2>/dev/null
+echo "gz_eval_run: $STATUS ($DETAIL)" | tee -a "$OUT/run.log"
+case $STATUS in ok) exit 0;; crash) exit 10;; hang) exit 11;; policy_exited) exit 12;; *) exit 13;; esac

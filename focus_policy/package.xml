@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>focus_policy</name>
+  <version>0.0.1</version>
+  <description>focus-uy learned insertion policies (Diffusion Policy, + ResiP residual) as an aic_model Policy. Participant side: official interfaces only.</description>
+  <maintainer email="santiago.pais@focus.uy">Santiago Pais</maintainer>
+  <license>Apache-2.0</license>
+
+  <exec_depend>aic_control_interfaces</exec_depend>
+  <exec_depend>aic_model</exec_depend>
+  <exec_depend>aic_model_interfaces</exec_depend>
+  <exec_depend>aic_task_interfaces</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

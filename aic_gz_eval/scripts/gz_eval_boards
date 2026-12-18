@@ -1,0 +1,42 @@
+#!/bin/bash
+# Run a policy on a directory of one-board aic_engine configs (board_*.yaml), one gz_eval_run per board, each in a fresh
+# simulation (a board's start pose is its own config's home_joint_positions, so every board needs its own aic_engine).
+#
+#   gz_eval_boards --boards <dir> --out <dir> [--only N,M,...] [--retries 2] [gz_eval_run options, e.g. --trace]
+#
+# Board <name> lands in <out>/<name>/ (gz_eval_run's layout). A board whose <out>/<name>/done exists is skipped, so an
+# interrupted run resumes where it stopped. A run that doesn't end ok (gz_eval_run's crash / hang / policy_exited /
+# engine_failed, see its run_status.json) is run again on a fresh simulation, up to --retries times; each failed
+# attempt is kept as <out>/<name>.fail<k>. Every attempt (board, attempt, status, exit code, wall time) is appended to
+# <out>/boards.tsv. Exits 0 when every board ended ok (whatever the policy did), 1 otherwise.
+set -uo pipefail
+
+BOARDS=; OUT=; ONLY=; RETRIES=2; PASS=()
+while [[ $# -gt 0 ]]; do case $1 in
+  --boards) BOARDS=$2; shift 2;; --out) OUT=$2; shift 2;; --only) ONLY=$2; shift 2;; --retries) RETRIES=$2; shift 2;;
+  *) PASS+=("$1"); shift;; esac; done
+[[ -d $BOARDS && -n $OUT ]] || { echo "need --boards <dir> --out <dir>" >&2; exit 2; }
+mkdir -p "$OUT"
+[[ -f $BOARDS/boards.json ]] && cp "$BOARDS/boards.json" "$OUT/boards.json"
+RUN=$(dirname "$(readlink -f "$0")")/gz_eval_run
+
+failed=0
+for cfg in "$BOARDS"/board_*.yaml; do
+  name=$(basename "$cfg" .yaml)
+  if [[ -n $ONLY ]] && ! grep -qw "$((10#${name#board_}))" <<< "${ONLY//,/ }"; then continue; fi
+  [[ -f $OUT/$name/done ]] && { echo "gz_eval_boards: $name already done, skipped"; continue; }
+  rm -rf "${OUT:?}/$name" "${OUT:?}/$name".fail*
+  ok=0
+  for attempt in $(seq 0 "$RETRIES"); do
+    t0=$(date +%s)
+    echo "gz_eval_boards: $name (attempt $attempt)"
+    "$RUN" --config "$cfg" --out "$OUT/$name" "${PASS[@]}"
+    rc=$?
+    status=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['status'])" "$OUT/$name/run_status.json" 2>/dev/null || echo unknown)
+    printf '%s\t%s\t%s\t%s\t%ss\n' "$name" "$attempt" "$status" "$rc" "$(( $(date +%s) - t0 ))" >> "$OUT/boards.tsv"
+    if [[ $rc == 0 ]]; then touch "$OUT/$name/done"; ok=1; break; fi
+    mv "$OUT/$name" "$OUT/$name.fail$attempt"
+  done
+  [[ $ok == 1 ]] || failed=1
+done
+exit $failed
